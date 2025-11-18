@@ -14,70 +14,110 @@ on:
     branches: [main, master]
 
 jobs:
-  build:
+  # Detect whether repository contains Node/Python artifacts so subsequent jobs
+  # only run when relevant files exist. This avoids relying solely on "changed
+  # paths" and makes the behaviour deterministic for repo bootstraps.
+  detect:
     runs-on: ubuntu-latest
-
+    outputs:
+      node: ${{ steps.detect.outputs.node }}
+      python: ${{ steps.detect.outputs.python }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - id: detect
+        run: |
+          node_found=false
+          python_found=false
+
+          if [ -f package.json ] || [ -f package-lock.json ]; then
+            node_found=true
+          fi
+
+          if [ -f requirements.txt ] || [ -d tests ] || ls **/*.py >/dev/null 2>&1; then
+            python_found=true
+          fi
+
+          echo "node=${node_found}" >> $GITHUB_OUTPUT
+          echo "python=${python_found}" >> $GITHUB_OUTPUT
+
+  # Node job: matrix across Node versions. Runs only if `detect` found Node files.
+  node:
+    needs: detect
+    runs-on: ubuntu-latest
+    if: needs.detect.outputs.node == 'true'
+    strategy:
+      matrix:
+        node-version: [18.x, 20.x]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 'lts/*'
+          node-version: ${{ matrix.node-version }}
 
-      - name: Cache Node (npm)
+      - name: Cache npm and node_modules
         uses: actions/cache@v4
         with:
-          path: ~/.npm
-          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          path: |
+            ~/.npm
+            **/node_modules
+          key: ${{ runner.os }}-node-${{ matrix.node-version }}-${{ hashFiles('**/package-lock.json','**/yarn.lock','**/pnpm-lock.yaml') }}
           restore-keys: |
+            ${{ runner.os }}-node-${{ matrix.node-version }}-
             ${{ runner.os }}-node-
 
-      - name: Install Node dependencies (if present)
+      - name: Install dependencies
         shell: bash
         run: |
           set -euo pipefail
           if [ -f package.json ]; then
-            echo "Detected package.json — installing Node dependencies"
             npm ci --prefer-offline --no-audit --progress=false
           else
             echo "No package.json found — skipping Node install"
           fi
 
-      - name: Run Node tests (if present)
+      - name: Run tests
         shell: bash
         run: |
           set -euo pipefail
           if [ -f package.json ]; then
-            if npm test --silent; then
-              echo "npm test succeeded"
-            else
-              echo "npm test failed" >&2
-              exit 1
-            fi
+            npm test --silent
           else
             echo "No package.json found — skipping Node tests"
           fi
 
+  # Python job: matrix across Python versions. Runs only if `detect` found Python files.
+  python:
+    needs: detect
+    runs-on: ubuntu-latest
+    if: needs.detect.outputs.python == 'true'
+    strategy:
+      matrix:
+        python-version: [3.10, 3.11]
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Setup Python
         uses: actions/setup-python@v4
         with:
-          python-version: '3.x'
+          python-version: ${{ matrix.python-version }}
 
       - name: Cache pip
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          key: ${{ runner.os }}-pip-${{ matrix.python-version }}-${{ hashFiles('**/requirements.txt') }}
           restore-keys: |
+            ${{ runner.os }}-pip-${{ matrix.python-version }}-
             ${{ runner.os }}-pip-
 
-      - name: Install Python dependencies (if present)
+      - name: Install dependencies
         shell: bash
         run: |
           set -euo pipefail
           if [ -f requirements.txt ]; then
-            echo "Detected requirements.txt — creating venv and installing Python deps"
             python -m venv .venv
             source .venv/bin/activate
             pip install --upgrade pip
@@ -86,7 +126,7 @@ jobs:
             echo "No requirements.txt found — skipping Python install"
           fi
 
-      - name: Run Python tests (if present)
+      - name: Run tests
         shell: bash
         run: |
           set -euo pipefail
@@ -98,4 +138,42 @@ jobs:
             pytest
           else
             echo "No Python tests found — skipping pytest"
+          fi
+
+  # Aggregate build job: keeps the `build` status-check context used by branch protection.
+  # It inspects which language jobs were expected (from `detect`) and fails if any
+  # expected job did not succeed. This lets branch protection continue to require
+  # a single `build` check while still running language-specific matrices.
+  build:
+    needs: [detect, node, python]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine expected jobs
+        id: aggregate
+        run: |
+          echo "DETECT_NODE=${{ needs.detect.outputs.node }}"
+          echo "DETECT_PY=${{ needs.detect.outputs.python }}"
+
+          # Default to success unless we detect a failing need
+          exit_code=0
+
+          if [ "${{ needs.detect.outputs.node }}" = 'true' ]; then
+            if [ "${{ needs.node.result }}" != 'success' ]; then
+              echo "Node job did not succeed: ${{ needs.node.result }}"
+              exit_code=1
+            fi
+          fi
+
+          if [ "${{ needs.detect.outputs.python }}" = 'true' ]; then
+            if [ "${{ needs.python.result }}" != 'success' ]; then
+              echo "Python job did not succeed: ${{ needs.python.result }}"
+              exit_code=1
+            fi
+          fi
+
+          if [ "$exit_code" -ne 0 ]; then
+            echo "One or more required jobs failed; failing aggregate build."
+            exit $exit_code
+          else
+            echo "All required jobs succeeded."
           fi
