@@ -5,6 +5,13 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+name: "CI (status check: build)"
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
 
 jobs:
   build:
@@ -18,40 +25,77 @@ jobs:
         with:
           node-version: 'lts/*'
 
+      - name: Cache Node (npm)
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: ${{ runner.os }}-node-${{ hashFiles('**/package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-node-
+
+      - name: Install Node dependencies (if present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            echo "Detected package.json — installing Node dependencies"
+            npm ci --prefer-offline --no-audit --progress=false
+          else
+            echo "No package.json found — skipping Node install"
+          fi
+
+      - name: Run Node tests (if present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            if npm test --silent; then
+              echo "npm test succeeded"
+            else
+              echo "npm test failed" >&2
+              exit 1
+            fi
+          else
+            echo "No package.json found — skipping Node tests"
+          fi
+
       - name: Setup Python
         uses: actions/setup-python@v4
         with:
           python-version: '3.x'
 
-      - name: Run basic checks
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install Python dependencies (if present)
         shell: bash
         run: |
-          echo "Workflow initialized by *workflow-init"
-
-          if [ -f package.json ]; then
-            echo "Detected package.json — installing and running npm test if defined"
-            npm ci --prefer-offline --no-audit --progress=false || true
-            if npm test --silent; then
-              echo "npm test succeeded"
-            else
-              echo "npm test returned non-zero or is not defined"
-            fi
-          else
-            echo "No package.json found — skipping Node steps"
-          fi
-
+          set -euo pipefail
           if [ -f requirements.txt ]; then
-            echo "Detected requirements.txt — preparing Python venv and running tests if present"
+            echo "Detected requirements.txt — creating venv and installing Python deps"
             python -m venv .venv
             source .venv/bin/activate
-            pip install --upgrade pip || true
-            pip install -r requirements.txt || true
-            if [ -d tests ] || command -v pytest >/dev/null 2>&1; then
-              pip install pytest || true
-              pytest || true
-            else
-              echo "No tests found — skipping pytest"
-            fi
+            pip install --upgrade pip
+            pip install -r requirements.txt
           else
-            echo "No requirements.txt found — skipping Python steps"
+            echo "No requirements.txt found — skipping Python install"
+          fi
+
+      - name: Run Python tests (if present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f requirements.txt ] || [ -d tests ]; then
+            if [ -f .venv/bin/activate ]; then
+              source .venv/bin/activate
+            fi
+            pip install pytest
+            pytest
+          else
+            echo "No Python tests found — skipping pytest"
           fi
