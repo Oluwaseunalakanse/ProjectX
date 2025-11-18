@@ -5,53 +5,175 @@ on:
     branches: [main, master]
   pull_request:
     branches: [main, master]
+name: "CI (status check: build)"
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
 
 jobs:
-  build:
+  # Detect whether repository contains Node/Python artifacts so subsequent jobs
+  # only run when relevant files exist. This avoids relying solely on "changed
+  # paths" and makes the behaviour deterministic for repo bootstraps.
+  detect:
     runs-on: ubuntu-latest
-
+    outputs:
+      node: ${{ steps.detect.outputs.node }}
+      python: ${{ steps.detect.outputs.python }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - id: detect
+        run: |
+          node_found=false
+          python_found=false
+
+          if [ -f package.json ] || [ -f package-lock.json ]; then
+            node_found=true
+          fi
+
+          if [ -f requirements.txt ] || [ -d tests ] || ls **/*.py >/dev/null 2>&1; then
+            python_found=true
+          fi
+
+          echo "node=${node_found}" >> $GITHUB_OUTPUT
+          echo "python=${python_found}" >> $GITHUB_OUTPUT
+
+  # Node job: matrix across Node versions. Runs only if `detect` found Node files.
+  node:
+    needs: detect
+    runs-on: ubuntu-latest
+    if: needs.detect.outputs.node == 'true'
+    strategy:
+      matrix:
+        node-version: [18.x, 20.x]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 'lts/*'
+          node-version: ${{ matrix.node-version }}
+
+      - name: Cache npm and node_modules
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            **/node_modules
+          key: ${{ runner.os }}-node-${{ matrix.node-version }}-${{ hashFiles('**/package-lock.json','**/yarn.lock','**/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ matrix.node-version }}-
+            ${{ runner.os }}-node-
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            npm ci --prefer-offline --no-audit --progress=false
+          else
+            echo "No package.json found — skipping Node install"
+          fi
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package.json ]; then
+            npm test --silent
+          else
+            echo "No package.json found — skipping Node tests"
+          fi
+
+  # Python job: matrix across Python versions. Runs only if `detect` found Python files.
+  python:
+    needs: detect
+    runs-on: ubuntu-latest
+    if: needs.detect.outputs.python == 'true'
+    strategy:
+      matrix:
+        python-version: [3.10, 3.11]
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Setup Python
         uses: actions/setup-python@v4
         with:
-          python-version: '3.x'
+          python-version: ${{ matrix.python-version }}
 
-      - name: Run basic checks
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ matrix.python-version }}-${{ hashFiles('**/requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-${{ matrix.python-version }}-
+            ${{ runner.os }}-pip-
+
+      - name: Install dependencies
         shell: bash
         run: |
-          echo "Workflow initialized by *workflow-init"
-
-          if [ -f package.json ]; then
-            echo "Detected package.json — installing and running npm test if defined"
-            npm ci --prefer-offline --no-audit --progress=false || true
-            if npm test --silent; then
-              echo "npm test succeeded"
-            else
-              echo "npm test returned non-zero or is not defined"
-            fi
-          else
-            echo "No package.json found — skipping Node steps"
-          fi
-
+          set -euo pipefail
           if [ -f requirements.txt ]; then
-            echo "Detected requirements.txt — preparing Python venv and running tests if present"
             python -m venv .venv
             source .venv/bin/activate
-            pip install --upgrade pip || true
-            pip install -r requirements.txt || true
-            if [ -d tests ] || command -v pytest >/dev/null 2>&1; then
-              pip install pytest || true
-              pytest || true
-            else
-              echo "No tests found — skipping pytest"
-            fi
+            pip install --upgrade pip
+            pip install -r requirements.txt
           else
-            echo "No requirements.txt found — skipping Python steps"
+            echo "No requirements.txt found — skipping Python install"
+          fi
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f requirements.txt ] || [ -d tests ]; then
+            if [ -f .venv/bin/activate ]; then
+              source .venv/bin/activate
+            fi
+            pip install pytest
+            pytest
+          else
+            echo "No Python tests found — skipping pytest"
+          fi
+
+  # Aggregate build job: keeps the `build` status-check context used by branch protection.
+  # It inspects which language jobs were expected (from `detect`) and fails if any
+  # expected job did not succeed. This lets branch protection continue to require
+  # a single `build` check while still running language-specific matrices.
+  build:
+    needs: [detect, node, python]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine expected jobs
+        id: aggregate
+        run: |
+          echo "DETECT_NODE=${{ needs.detect.outputs.node }}"
+          echo "DETECT_PY=${{ needs.detect.outputs.python }}"
+
+          # Default to success unless we detect a failing need
+          exit_code=0
+
+          if [ "${{ needs.detect.outputs.node }}" = 'true' ]; then
+            if [ "${{ needs.node.result }}" != 'success' ]; then
+              echo "Node job did not succeed: ${{ needs.node.result }}"
+              exit_code=1
+            fi
+          fi
+
+          if [ "${{ needs.detect.outputs.python }}" = 'true' ]; then
+            if [ "${{ needs.python.result }}" != 'success' ]; then
+              echo "Python job did not succeed: ${{ needs.python.result }}"
+              exit_code=1
+            fi
+          fi
+
+          if [ "$exit_code" -ne 0 ]; then
+            echo "One or more required jobs failed; failing aggregate build."
+            exit $exit_code
+          else
+            echo "All required jobs succeeded."
           fi
